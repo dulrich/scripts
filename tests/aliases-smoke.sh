@@ -274,6 +274,137 @@ else
 	skip 'Git completion registration (system support unavailable)'
 fi
 
+# --- whatis: fixtures with stubbed apt/dpkg/man so the host cannot satisfy a probe ---
+wt=$fixture_root/whatis
+mkdir -p "$wt/stubs" "$wt/stubs_af" "$wt/minimal" "$wt/fx1" "$wt/fx2" "$wt/alt"
+for _tool in readlink file cat; do
+	_tp=$(command -v "$_tool") && ln -s "$_tp" "$wt/minimal/$_tool"
+done
+_stub() {
+	printf '#!/bin/bash\n%s\n' "$2" > "$1"
+	chmod +x "$1"
+}
+_stub "$wt/stubs/dpkg-query" 'case ${2-} in
+/usr/bin/which.debianutils|*/which.debianutils) echo "debianutils: /usr/bin/which.debianutils" ;;
+/usr/bin/zz-fake) echo "fakepkg: /usr/bin/zz-fake" ;;
+*/sbin/instbin) echo "instpkg: /usr/sbin/instbin" ;;
+*/mytool.real) echo "mypkg: /usr/lib/mytool.real" ;;
+*) echo "dpkg-query: no path found matching pattern ${2-}" >&2; exit 1 ;;
+esac'
+cp "$wt/stubs/dpkg-query" "$wt/stubs/dpkg"
+_stub "$wt/stubs/apt-cache" 'case $1 in
+policy) [ "$2" = ufw ] && printf "ufw:\n  Installed: (none)\n  Candidate: 0.36.2-9\n  Version table:\n" ;;
+show) [ "${3-$2}" = ufw ] && printf "Package: ufw\nDescription-en: program for managing a Netfilter firewall\n" ;;
+esac
+exit 0'
+_stub "$wt/stubs/update-alternatives" '[ "$1 $2" = "--query mytool" ] && printf "Name: mytool\nStatus: manual\n"; exit 0'
+_stub "$wt/stubs/man" '[ "$1 $2" = "-f mytool" ] && { echo "mytool (1) - a stub tool"; exit 0; }; echo "nothing appropriate" >&2; exit 16'
+_stub "$wt/stubs_af/apt-file" 'case $STUB_APT_FILE in
+index) case $3 in *remotebin*) echo "remotepkg: /usr/bin/remotebin"; exit 0 ;; esac; exit 1 ;;
+*) echo "E: The cache is empty. You need to run apt-file update first." >&2; exit 1 ;;
+esac'
+printf '#!/bin/sh\n:\n' > "$wt/fx1/dup"
+cp "$wt/fx1/dup" "$wt/fx2/dup"
+cp "$wt/fx1/dup" "$wt/alt/mytool.real"
+chmod +x "$wt/fx1/dup" "$wt/fx2/dup" "$wt/alt/mytool.real"
+ln -s "$wt/alt/mytool" "$wt/fx1/mytool"
+ln -s mytool.real "$wt/alt/mytool"
+ln -s "$wt/fx2/loopb" "$wt/fx2/loopa"
+ln -s "$wt/fx2/loopa" "$wt/fx2/loopb"
+
+# Run in a subshell so PATH and stub variables never leak into later tests.
+# Usage: wt_run STUBDIRS... -- ARGS ; sets wt_out and wt_rc inside the subshell.
+wt_run() {
+	local extra=$1
+	shift
+	(
+		export PATH="$wt/stubs${extra:+:$wt/stubs_af}:$wt/fx1:$wt/fx2:$wt/minimal"
+		export WHATIS_ALTERNATIVES_ROOT="$wt/alt"
+		# Source the Debian hook explicitly: the fixture alias chain only loads it on Debian hosts.
+		# shellcheck source=/dev/null
+		source "$fixture_repo/debian-aliases.sh"
+		alias wt_alias='echo hi'
+		wt_func() { :; }
+		whatis "$@" >"$wt/out" 2>&1
+		printf '%s\n' "$?" >"$wt/rc"
+	)
+	wt_out=$(<"$wt/out")
+	wt_rc=$(<"$wt/rc")
+}
+
+wt_run '' wt_alias wt_func cd dup mytool
+assert_contains "$wt_out" "alias: alias wt_alias='echo hi'" 'whatis shows an alias'
+assert_contains "$wt_out" 'function:' 'whatis shows a function'
+assert_contains "$wt_out" 'builtin' 'whatis shows a builtin'
+assert_contains "$wt_out" "$wt/fx1/dup" 'whatis shows the first duplicate PATH hit'
+assert_contains "$wt_out" "$wt/fx2/dup" 'whatis keeps the second duplicate PATH hit'
+_before=${wt_out%%"$wt/fx2/dup"*}
+assert_contains "$_before" "$wt/fx1/dup" 'duplicate PATH hits keep PATH order'
+assert_contains "$wt_out" "$wt/fx1/mytool -> $wt/alt/mytool -> $wt/alt/mytool.real" 'whatis prints the hop-by-hop chain, resolving relative targets'
+assert_contains "$wt_out" 'alternatives: mytool (manual)' 'whatis shows the alternatives group and mode'
+assert_contains "$wt_out" 'package: mypkg' 'whatis shows the owner of the final chain target'
+assert_contains "$wt_out" 'man: mytool (1) - a stub tool' 'whatis appends the man -f summary'
+assert_contains "$wt_out" 'apt-file is not installed' 'absent apt-file prints the unavailable line'
+assert_eq '0' "$wt_rc" 'whatis exits 0 when names matched'
+
+wt_run '' ufw
+assert_contains "$wt_out" 'package: ufw (not installed, 0.36.2-9): program for managing a Netfilter firewall' 'whatis shows an exact not-installed package match with its description'
+
+(
+	PATH="$wt/stubs:$wt/minimal"
+	# shellcheck source=/dev/null
+	source "$fixture_repo/debian-aliases.sh"
+	declare -a owners=()
+	: "${owners[*]-}"
+	_whatis_apt_hook owner owners /bin/zz-fake >"$wt/out" 2>&1
+)
+assert_contains "$(<"$wt/out")" 'package: fakepkg' 'owner lookup falls back to the other usrmerge spelling'
+
+wt_run af instbin remotebin
+assert_contains "$wt_out" 'instpkg provides instbin' 'installed binary match comes from dpkg path patterns'
+
+STUB_APT_FILE=noindex wt_run af remotebin
+assert_contains "$wt_out" 'no usable index' 'apt-file without an index prints a distinct unavailable line'
+assert_not_contains "$wt_out" 'is not installed' 'the no-index line is not the apt-file-absent line'
+
+STUB_APT_FILE=index wt_run af remotebin
+assert_contains "$wt_out" 'uninstalled binary: remotepkg provides /usr/bin/remotebin' 'apt-file with an index reports a match'
+
+wt_run '' "$wt/fx1/dup" "$wt/missing-path"
+assert_contains "$wt_out" "file: $wt/fx1/dup" 'a found direct path is described'
+assert_contains "$wt_out" "$wt/missing-path
+  not found" 'a missing direct path is reported as not found'
+assert_eq '0' "$wt_rc" 'a mixed hit and miss request exits 0'
+
+wt_run '' zz-nothing-here "$wt/missing-path"
+assert_eq '1' "$wt_rc" 'an all-miss request exits 1'
+
+wt_run '' "$wt/fx2/loopa"
+assert_contains "$wt_out" 'chain capped at 40 hops' 'a symlink loop trips the visible hop cap'
+
+wt_run '' --help
+assert_contains "$wt_out" 'usage: whatis' 'whatis --help prints usage'
+assert_eq '0' "$wt_rc" 'whatis --help exits 0'
+wt_run ''
+assert_eq '2' "$wt_rc" 'whatis with no arguments exits 2'
+
+# No new variables or shell options after a call (same shell, output to a file).
+(
+	PATH="$wt/stubs:$wt/fx1:$wt/minimal"
+	# shellcheck source=/dev/null
+	source "$fixture_repo/debian-aliases.sh"
+	vars_before='' vars_after='' opts_before='' opts_after=''
+	vars_before=$(compgen -v)
+	opts_before=$(shopt; set +o)
+	whatis wt_func mytool ufw >/dev/null 2>&1
+	vars_after=$(compgen -v)
+	opts_after=$(shopt; set +o)
+	[[ $vars_before == "$vars_after" ]] && echo vars-ok >"$wt/leak"
+	[[ $opts_before == "$opts_after" ]] && echo opts-ok >>"$wt/leak"
+)
+assert_contains "$(<"$wt/leak")" 'vars-ok' 'whatis leaves no new shell variables'
+assert_contains "$(<"$wt/leak")" 'opts-ok' 'whatis leaves shell options unchanged'
+
 printf '1..%d\n' "$((pass_count + fail_count + skip_count))"
 printf '%d passed, %d failed, %d skipped\n' "$pass_count" "$fail_count" "$skip_count"
 

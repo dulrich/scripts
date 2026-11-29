@@ -24,3 +24,151 @@ alias aar="sudo apt-add-repository"
 
 
 
+
+# apt hook for aliases.sh's whatis: owning packages, exact package-name match,
+# installed and (via apt-file) uninstalled binary matches. Each tool is probed
+# with `command -v` at call time and degrades silently when missing.
+#   _whatis_apt_hook owner OWNERS_ARRAY_NAME PATH...   (per file hit)
+#   _whatis_apt_hook name  OWNERS_ARRAY_NAME NAME      (per bare name)
+# Returns 0 when it matched anything. Displayed paths are never rewritten.
+
+# The other usrmerge spelling of an absolute path (nothing for other paths).
+_whatis_apt_usrmerge() {
+	case $1 in
+		/usr/bin/* | /usr/sbin/* | /usr/lib*) printf '%s\n' "${1#/usr}" ;;
+		/bin/* | /sbin/* | /lib*) printf '/usr%s\n' "$1" ;;
+	esac
+}
+
+# Name sanity check (case globs, so BASH_REMATCH is never touched): pkg = Debian
+# package-name charset, bin = binary-name charset.
+_whatis_apt_valid() {
+	case $2 in
+		pkg) case $1 in '' | [!a-z0-9]* | *[!a-z0-9+.-]*) return 1 ;; esac ;;
+		*) case $1 in '' | [!A-Za-z0-9_]* | *[!A-Za-z0-9_+.-]*) return 1 ;; esac ;;
+	esac
+}
+
+# Append the owners of each given path to the array named by $1 (no repeats).
+_whatis_apt_collect() {
+	local -n _wa_acc=$1
+	local p line o dup
+	shift
+	for p in "$@"; do
+		while IFS= read -r line; do
+			case $line in
+				diversion*) continue ;;
+				*': /'*) o=${line%%: /*} ;;
+				*) continue ;;
+			esac
+			dup=0
+			for line in "${_wa_acc[@]}"; do [ "$line" = "$o" ] && dup=1; done
+			[ "$dup" = 1 ] || _wa_acc+=("$o")
+		done < <(dpkg-query -S "$p" 2>/dev/null)
+	done
+}
+
+_whatis_apt_hook() {
+	local phase=$1
+	local -n _wa_owned=$2
+	local name p o alt dup out line pol inst cand desc rx rc=1
+	local -a found=() abs=() alts=()
+	shift 2
+	case $phase in
+		owner)
+			command -v dpkg-query >/dev/null 2>&1 || return 1
+			for p in "$@"; do
+				case $p in /*) abs+=("$p") ;; esac
+			done
+			_whatis_apt_collect found "${abs[@]}"
+			if [ "${#found[@]}" = 0 ]; then
+				for p in "${abs[@]}"; do
+					alt=$(_whatis_apt_usrmerge "$p")
+					[ -n "$alt" ] && alts+=("$alt")
+				done
+				_whatis_apt_collect found "${alts[@]}"
+			fi
+			for o in "${found[@]}"; do
+				printf '    package: %s\n' "$o"
+				dup=0
+				for line in "${_wa_owned[@]}"; do [ "$line" = "$o" ] && dup=1; done
+				[ "$dup" = 1 ] || _wa_owned+=("$o")
+				rc=0
+			done
+			return "$rc"
+			;;
+		name)
+			name=$1
+			if command -v apt-cache >/dev/null 2>&1 && _whatis_apt_valid "$name" pkg; then
+				pol=$(apt-cache policy "$name" 2>/dev/null)
+				inst=
+				cand=
+				while IFS= read -r line; do
+					case $line in
+						'  Installed: '*) inst=${line#'  Installed: '} ;;
+						'  Candidate: '*) cand=${line#'  Candidate: '} ;;
+					esac
+				done <<<"$pol"
+				if [ -n "$inst$cand" ] && ! { [ "${inst:-(none)}" = '(none)' ] && [ "${cand:-(none)}" = '(none)' ]; }; then
+					desc=
+					while IFS= read -r line; do
+						case $line in
+							'Description-en: '*) desc=${line#'Description-en: '}; break ;;
+							'Description: '*) [ -n "$desc" ] || desc=${line#'Description: '} ;;
+						esac
+					done < <(apt-cache show --no-all-versions "$name" 2>/dev/null)
+					if [ "${inst:-(none)}" = '(none)' ]; then
+						printf '  package: %s (not installed, %s): %s\n' "$name" "$cand" "$desc"
+					else
+						printf '  package: %s (installed, %s): %s\n' "$name" "$inst" "$desc"
+					fi
+					rc=0
+				fi
+			fi
+			_whatis_apt_valid "$name" bin || return "$rc"
+			if command -v dpkg-query >/dev/null 2>&1; then
+				for p in "*/bin/$name" "*/sbin/$name"; do
+					found=()
+					_whatis_apt_collect found "$p"
+					for o in "${found[@]}"; do
+						dup=0
+						for line in "${_wa_owned[@]}"; do [ "$line" = "$o" ] && dup=1; done
+						[ "$dup" = 1 ] && continue
+						_wa_owned+=("$o")
+						printf '  installed binary: %s provides %s\n' "$o" "$name"
+						rc=0
+					done
+				done
+			fi
+			if ! command -v apt-file >/dev/null 2>&1; then
+				printf '  uninstalled-binary search unavailable: apt-file is not installed\n'
+			else
+				rx="/s?bin/${name//./[.]}\$"
+				rx=${rx//+/[+]}
+				out=$(apt-file search -x "$rx" 2>&1)
+				found=()
+				while IFS= read -r line; do
+					case $line in
+						*': /'*bin/"$name") found+=("$line") ;;
+					esac
+				done <<<"$out"
+				if [ "${#found[@]}" -gt 0 ]; then
+					for line in "${found[@]}"; do
+						o=${line%%: /*}
+						dup=0
+						for p in "${_wa_owned[@]}"; do [ "$p" = "$o" ] && dup=1; done
+						[ "$dup" = 1 ] && continue
+						printf '  uninstalled binary: %s provides %s\n' "$o" "${line#*: }"
+						rc=0
+					done
+				elif [ -n "$out" ]; then
+					printf '  uninstalled-binary search unavailable: apt-file has no usable index (%s)\n' "${out%%$'\n'*}"
+				else
+					printf '  uninstalled-binary search: no matches\n'
+				fi
+			fi
+			return "$rc"
+			;;
+	esac
+	return 1
+}

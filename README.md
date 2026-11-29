@@ -34,7 +34,7 @@ tests/                the shell gate and the repo-level smoke suites
 
 ## Alias chain
 
-`aliases.sh` is the root. It always sources `git-aliases.sh`, then `debian-aliases.sh` or `gentoo-aliases.sh` depending on the OS it detects. It also sources two optional files when they exist: `config.sh` (per-machine overrides) and `private/aliases.sh` (see Local overrides). `git-aliases.sh` relies on helpers defined in `aliases.sh`, so it must be sourced after it.
+`aliases.sh` is the root. It always sources `git-aliases.sh`, then `debian-aliases.sh` or `gentoo-aliases.sh` depending on the OS it detects. It also sources two optional files when they exist: `config.sh` (per-machine overrides) and `private/aliases.sh` (see Local overrides). `git-aliases.sh` relies on helpers defined in `aliases.sh`, so it must be sourced after it. The chain also defines a `whatis` function that shadows man-db's `whatis` in shells that source it; `command whatis` reaches the original.
 
 ## The `util` router
 

@@ -324,6 +324,148 @@ xd() {
 	./debug.sh
 }
 
+# whatis: say what each name is. Shadows man-db's whatis in shells that source
+# this file; `command whatis` reaches the original. Function only (no alias).
+# Walks `type -a` (every hit, duplicates kept), symlink chains, alternatives
+# groups, and calls the optional _whatis_apt_hook (see debian-aliases.sh).
+_whatis_usage() {
+	printf '%s\n' 'usage: whatis NAME|PATH...' \
+		'  Describe each NAME: every alias, function, builtin, keyword and PATH hit' \
+		'  (duplicates kept), the symlink chain behind each file, its alternatives' \
+		'  group, owning package and package matches on apt systems, and the man -f' \
+		'  summary. An argument containing / is described as a path.' \
+		'  Exit 0 if anything matched, 1 if nothing did, 2 on missing arguments.'
+}
+
+# Print the symlink chain for $1, one hop per line (relative targets resolve
+# against the link's own directory; capped at 40 hops with a marker line).
+_whatis_hops() {
+	local cur=$1 hops=0 tgt dir
+	printf '%s\n' "$cur"
+	while [ -L "$cur" ]; do
+		if [ "$hops" -ge 40 ]; then
+			printf '%s\n' '[chain capped at 40 hops]'
+			break
+		fi
+		tgt=$(readlink -- "$cur") || break
+		case $tgt in
+			/*) ;;
+			*)
+				dir=${cur%/*}
+				[ "$dir" = "$cur" ] && dir=.
+				tgt=$dir/$tgt
+				;;
+		esac
+		printf '%s\n' "$tgt"
+		cur=$tgt
+		hops=$((hops + 1))
+	done
+}
+
+# Print "group (mode)" when hop $1 sits directly under the alternatives root.
+# WHATIS_ALTERNATIVES_ROOT is a private test seam; the default is production.
+_whatis_alternative() {
+	local root=${WHATIS_ALTERNATIVES_ROOT:-/etc/alternatives} grp line mode=
+	case $1 in
+		"$root"/*) grp=${1#"$root"/} ;;
+		*) return 1 ;;
+	esac
+	case $grp in '' | */*) return 1 ;; esac
+	command -v update-alternatives >/dev/null 2>&1 || return 1
+	while IFS= read -r line; do
+		case $line in 'Status: '*) mode=${line#Status: } ;; esac
+	done < <(update-alternatives --query "$grp" 2>/dev/null)
+	[ -n "$mode" ] || return 1
+	printf '%s (%s)\n' "$grp" "$mode"
+}
+
+# Describe one file path: chain, alternatives, optional file(1), owning package.
+# $1 path, $2 name of the caller's owners array, $3 "direct" for a path argument.
+# Returns 0 when the apt hook reported an owner.
+_whatis_file_hit() {
+	local path=$1 kind=${3-} chain='' hop alt desc
+	local -a hops=()
+	while IFS= read -r hop; do hops+=("$hop"); done < <(_whatis_hops "$path")
+	for hop in "${hops[@]}"; do
+		if [ -z "$chain" ]; then chain=$hop; else chain+=" -> $hop"; fi
+	done
+	printf '  file: %s\n' "$chain"
+	for hop in "${hops[@]}"; do
+		if alt=$(_whatis_alternative "$hop"); then
+			printf '    alternatives: %s\n' "$alt"
+		fi
+	done
+	if [ "$kind" = direct ] && command -v file >/dev/null 2>&1; then
+		desc=$(file -b -- "$path" 2>/dev/null) && printf '    type: %s\n' "$desc"
+	fi
+	if declare -F _whatis_apt_hook >/dev/null; then
+		_whatis_apt_hook owner "$2" "${hops[@]}"
+	else
+		return 1
+	fi
+}
+
+whatis() {
+	local _w_arg _w_i _w_matched=0 _w_found _w_line _w_fn _w_rest _w_out
+	local -a _w_kinds _w_paths _w_owners
+	case ${1-} in
+		--help | -h)
+			_whatis_usage
+			return 0
+			;;
+		'')
+			_whatis_usage >&2
+			return 2
+			;;
+	esac
+	for _w_arg in "$@"; do
+		printf '%s\n' "$_w_arg"
+		_w_found=0
+		_w_owners=()
+		if [[ $_w_arg == */* ]]; then
+			if [ -e "$_w_arg" ] || [ -L "$_w_arg" ]; then
+				_w_found=1
+				_whatis_file_hit "$_w_arg" _w_owners direct && _w_matched=1
+			fi
+		else
+			_w_kinds=()
+			_w_paths=()
+			while IFS= read -r _w_line; do _w_kinds+=("$_w_line"); done < <(type -at -- "$_w_arg" 2>/dev/null)
+			while IFS= read -r _w_line; do _w_paths+=("$_w_line"); done < <(type -ap -- "$_w_arg" 2>/dev/null)
+			_w_i=0
+			for _w_line in "${_w_kinds[@]}"; do
+				_w_found=1
+				case $_w_line in
+					alias) printf '  alias: %s\n' "$(alias -- "$_w_arg" 2>/dev/null)" ;;
+					keyword) printf '  keyword\n' ;;
+					builtin) printf '  builtin\n' ;;
+					function)
+						printf '  function:\n'
+						while IFS= read -r _w_out; do printf '    %s\n' "$_w_out"; done < <(declare -f -- "$_w_arg")
+						# extdebug is toggled in a subshell so the caller's options never change.
+						_w_fn=$(shopt -s extdebug; declare -F -- "$_w_arg")
+						_w_rest=${_w_fn#"$_w_arg "}
+						[ "$_w_rest" != "$_w_fn" ] && printf '    defined at %s:%s\n' "${_w_rest#* }" "${_w_rest%% *}"
+						;;
+					file)
+						_whatis_file_hit "${_w_paths[_w_i]}" _w_owners && _w_matched=1
+						_w_i=$((_w_i + 1))
+						;;
+				esac
+			done
+			if declare -F _whatis_apt_hook >/dev/null; then
+				_whatis_apt_hook name _w_owners "$_w_arg" && _w_found=1
+			fi
+			if command -v man >/dev/null 2>&1; then
+				_w_out=$(man -f "$_w_arg" 2>/dev/null) && [ -n "$_w_out" ] && printf '  man: %s\n' "$_w_out"
+			fi
+		fi
+		[ "$_w_found" = 1 ] && _w_matched=1
+		[ "$_w_found" = 0 ] && printf '  not found\n'
+	done
+	[ "$_w_matched" = 1 ]
+}
+
 alias size_here="du -sh .[^.]* * 2>/dev/null | sort -hr"
 
 reload() {
