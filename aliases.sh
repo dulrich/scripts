@@ -457,7 +457,9 @@ whatis() {
 				_whatis_apt_hook name _w_owners "$_w_arg" && _w_found=1
 			fi
 			if command -v man >/dev/null 2>&1; then
-				_w_out=$(man -f "$_w_arg" 2>/dev/null) && [ -n "$_w_out" ] && printf '  man: %s\n' "$_w_out"
+				while IFS= read -r _w_out; do
+					[ -n "$_w_out" ] && printf '  man: %s\n' "$_w_out"
+				done < <(man -f "$_w_arg" 2>/dev/null)
 			fi
 		fi
 		[ "$_w_found" = 1 ] && _w_matched=1
