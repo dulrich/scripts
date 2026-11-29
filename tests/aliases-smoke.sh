@@ -277,7 +277,7 @@ fi
 # --- whatis: fixtures with stubbed apt/dpkg/man so the host cannot satisfy a probe ---
 wt=$fixture_root/whatis
 mkdir -p "$wt/stubs" "$wt/stubs_af" "$wt/minimal" "$wt/fx1" "$wt/fx2" "$wt/alt"
-for _tool in readlink file cat; do
+for _tool in readlink file cat find du stat timeout tr wc grep; do
 	_tp=$(command -v "$_tool") && ln -s "$_tp" "$wt/minimal/$_tool"
 done
 _stub() {
@@ -320,6 +320,9 @@ wt_run() {
 	(
 		export PATH="$wt/stubs${extra:+:$wt/stubs_af}:$wt/fx1:$wt/fx2:$wt/minimal"
 		export WHATIS_ALTERNATIVES_ROOT="$wt/alt"
+		export HOME="$wt/home"
+		unset BUN_INSTALL CARGO_HOME PIPX_HOME
+		export NPM_CONFIG_PREFIX="${WT_NPM-}"
 		# Source the Debian hook explicitly: the fixture alias chain only loads it on Debian hosts.
 		# shellcheck source=/dev/null
 		source "$fixture_repo/debian-aliases.sh"
@@ -390,6 +393,105 @@ assert_contains "$wt_out" 'usage: whatis' 'whatis --help prints usage'
 assert_eq '0' "$wt_rc" 'whatis --help exits 0'
 wt_run ''
 assert_eq '2' "$wt_rc" 'whatis with no arguments exits 2'
+
+# --- whatis: file/directory details and provenance (fixture $HOME, controlled git/timeout) ---
+_stub "$wt/minimal/git" 'if [ "$1 $3 $4" = "-C rev-parse --show-toplevel" ]; then
+case $2 in "'"$wt"'/gitrepo"/*) echo "'"$wt"'/gitrepo"; exit 0 ;; esac
+fi
+exit 128'
+_stub "$wt/stubs/timeout" '[ "${STUB_TIMEOUT-}" = trip ] && { shift; "$@"; exit 124; }
+exec "'"$wt"'/minimal/timeout" "$@"'
+_mkx() {
+	mkdir -p "${1%/*}"
+	printf '#!/bin/sh\n:\n' > "$1"
+	chmod +x "$1"
+}
+h=$wt/home
+mkdir -p "$h/.local/bin" "$h/.bun/bin" "$h/.cargo/bin" "$wt/npmprefix/bin"
+_mkx "$h/.local/share/uv/tools/uvtool/bin/uvtool"
+ln -s "$h/.local/share/uv/tools/uvtool/bin/uvtool" "$h/.local/bin/uvtool"
+_mkx "$h/.local/share/pipx/venvs/pxpkg/bin/pxcmd"
+ln -s "$h/.local/share/pipx/venvs/pxpkg/bin/pxcmd" "$h/.local/bin/pxcmd"
+printf '#!/usr/bin/python3\n' > "$h/.local/bin/pipcmd"
+chmod +x "$h/.local/bin/pipcmd"
+mkdir -p "$h/.local/lib/python3.11/site-packages/pipdemo-1.2.dist-info"
+printf '../../../bin/pipcmd,sha256=abc,12\n' > "$h/.local/lib/python3.11/site-packages/pipdemo-1.2.dist-info/RECORD"
+_mkx "$h/.cargo/bin/rgx"
+_mkx "$h/.cargo/bin/rustup"
+ln -s rustup "$h/.cargo/bin/cargo"
+printf '[v1]\n"ripgrepx 1.0.0 (registry+https://example.invalid/index)" = ["rgx"]\n' > "$h/.cargo/.crates.toml"
+_mkx "$h/.bun/install/global/node_modules/@sc/bunpkg/bin/bunpkg"
+ln -s ../install/global/node_modules/@sc/bunpkg/bin/bunpkg "$h/.bun/bin/bunpkg"
+_mkx "$h/.bun/bin/bun"
+_mkx "$wt/npmprefix/lib/node_modules/npmpkg/bin/cli.js"
+ln -s ../lib/node_modules/npmpkg/bin/cli.js "$wt/npmprefix/bin/npmcmd"
+_mkx "$h/.local/share/claude/versions/9.9.9"
+ln -s "$h/.local/share/claude/versions/9.9.9" "$h/.local/bin/claudex"
+_mkx "$h/.local/opt/mantool-1.0/bin/mantool"
+_mkx "$wt/gitrepo/target/release/gitbin"
+
+wt_run '' "$h/.local/bin/uvtool" "$h/.local/bin/pxcmd" "$h/.local/bin/pipcmd" "$h/.cargo/bin/rgx" "$h/.cargo/bin/cargo" "$h/.bun/bin/bunpkg" "$h/.bun/bin/bun" "$h/.local/bin/claudex" "$h/.local/opt/mantool-1.0/bin/mantool" "$wt/gitrepo/target/release/gitbin" "$wt/fx1/dup"
+assert_contains "$wt_out" 'installed by: uv tool uvtool' 'provenance: uv tool'
+assert_contains "$wt_out" 'installed by: pipx pxpkg' 'provenance: pipx venv'
+assert_contains "$wt_out" 'installed by: pip --user pipdemo' 'provenance: pip --user via RECORD'
+assert_contains "$wt_out" 'installed by: cargo install ripgrepx' 'provenance: cargo crate from .crates.toml'
+assert_contains "$wt_out" 'installed by: rustup proxy (toolchain-managed)' 'provenance: rustup proxy'
+assert_contains "$wt_out" 'installed by: bun global @sc/bunpkg' 'provenance: bun global scoped package'
+assert_contains "$wt_out" 'installed by: bun installer' 'provenance: the bun binary itself'
+assert_contains "$wt_out" 'installed by: claude native installer 9.9.9' 'provenance: claude native installer'
+assert_contains "$wt_out" 'installed by: manual install mantool-1.0' 'provenance: ~/.local/opt manual install'
+assert_contains "$wt_out" "installed by: in git work tree $wt/gitrepo" 'provenance: git work tree location (stub git)'
+assert_contains "$wt_out" 'installed by: unmanaged' 'provenance: unmanaged fallback'
+WT_NPM="$wt/npmprefix" wt_run '' "$wt/npmprefix/bin/npmcmd"
+assert_contains "$wt_out" 'installed by: npm global npmpkg' 'provenance: npm global under NPM_CONFIG_PREFIX'
+WHATIS_PIP_CAP=0 wt_run '' "$h/.local/bin/pipcmd"
+assert_contains "$wt_out" 'installed by: unknown (pip' 'an exhausted pip budget reports unknown, not unmanaged'
+wt_run '' "$wt/alt/mytool.real"
+assert_not_contains "$wt_out" 'installed by' 'an apt-owned hit gets no provenance line'
+
+head -c 2048 /dev/zero > "$wt/blob2k"
+wt_run '' "$wt/blob2k"
+assert_contains "$wt_out" 'size: 2.0K (2048 bytes)' 'a file operand gets a human and byte size'
+ln -s "$wt/fx1/dup" "$wt/lnk"
+if command -v file >/dev/null 2>&1; then
+	wt_run '' "$wt/lnk"
+	assert_not_contains "$wt_out" 'type: symbolic link' 'the type line describes the link target (file -L)'
+else
+	skip 'file -L type line (file(1) unavailable)'
+fi
+ln -s "$wt/nope-target" "$wt/dangling"
+wt_run '' "$wt/dangling"
+assert_contains "$wt_out" 'target: unresolved' 'a dangling link is still found and marked unresolved'
+assert_not_contains "$wt_out" 'size:' 'a dangling link has no size or provenance details'
+assert_eq '0' "$wt_rc" 'a dangling link operand exits 0 (found)'
+
+# Directory details: a newline inside a name must not inflate the counts.
+mkdir -p "$wt/dirfx/sub"
+: > "$wt/dirfx/a"; : > "$wt/dirfx/b"; : > "$wt/dirfx/.dot"
+: > "$wt/dirfx/sub/c"; : > "$wt/dirfx/sub/d"; : > "$wt/dirfx/sub/"$'x\ny'
+wt_run '' "$wt/dirfx"
+assert_contains "$wt_out" 'children: 4' 'directory direct children include dotfiles'
+assert_contains "$wt_out" 'entries below: 7' 'directory total counts are NUL-safe for newline names'
+_dubytes=$(du -sxb "$wt/dirfx"); _dubytes=${_dubytes%%[[:space:]]*}
+assert_contains "$wt_out" "($_dubytes bytes)" 'directory size is exact when du finished in time'
+WHATIS_DIR_CAP=0 wt_run '' "$wt/dirfx"
+assert_contains "$wt_out" 'children: unknown (partial: cap reached)' 'a spent cap yields unknown, never a number'
+STUB_TIMEOUT=trip wt_run '' "$wt/dirfx"
+assert_contains "$wt_out" 'entries below: >=7 (partial: timed out)' 'output followed by a timeout failure is partial, not exact'
+mkdir -p "$wt/dirfx2/ok" "$wt/dirfx2/locked/inner"
+chmod 000 "$wt/dirfx2/locked"
+if [ "$(id -u)" = 0 ]; then
+	skip 'unreadable subdirectory case (running as root)'
+else
+	wt_run '' "$wt/dirfx2"
+	assert_contains "$wt_out" 'entries below: >=2 (partial: unreadable entries)' 'an unreadable subdirectory makes the total partial'
+fi
+chmod 755 "$wt/dirfx2/locked"
+mkdir -p "$wt/barefx/zzlocaldir"
+pushd "$wt/barefx" >/dev/null || exit 1
+wt_run '' zzlocaldir
+popd >/dev/null || exit 1
+assert_eq '1' "$wt_rc" 'a bare name equal to a local directory stays a miss'
 
 # No new variables or shell options after a call (same shell, output to a file).
 (

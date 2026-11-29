@@ -379,11 +379,298 @@ _whatis_alternative() {
 	printf '%s (%s)\n' "$grp" "$mode"
 }
 
+# Human-readable byte count with one decimal (1234567 -> 1.1M); pure integer math.
+_whatis_human() {
+	local b=$1 t u=K
+	if [ "$b" -lt 1024 ]; then
+		printf '%dB\n' "$b"
+		return 0
+	fi
+	t=$((b * 10 / 1024))
+	while [ "$t" -ge 10240 ] && [ "$u" != T ]; do
+		t=$((t / 1024))
+		case $u in K) u=M ;; M) u=G ;; G) u=T ;; esac
+	done
+	printf '%d.%d%s\n' $((t / 10)) $((t % 10)) "$u"
+}
+
+# Seconds ("1", "0.5") to microseconds; an empty or malformed value yields $2.
+_whatis_cap_us() {
+	local v=$1 int frac=
+	case $v in '' | *[!0-9.]* | *.*.* | .) printf '%s\n' "$2"; return 0 ;; esac
+	int=${v%%.*}
+	case $v in *.*) frac=${v#*.} ;; esac
+	frac=${frac}000000
+	frac=${frac:0:6}
+	printf '%d\n' $((10#${int:-0} * 1000000 + 10#$frac))
+}
+
+# Seconds left (decimal, for timeout) of a budget of $2 microseconds that began at
+# $1 (EPOCHREALTIME digits); fails when none is left.
+_whatis_budget() {
+	local start=$1 cap=$2 now=${EPOCHREALTIME//[!0-9]/} left
+	left=$((cap - (now - start)))
+	[ "$left" -gt 0 ] || return 1
+	printf '%d.%06d\n' $((left / 1000000)) $((left % 1000000))
+}
+
+# Count the entries below $3 (extra find args follow), NUL-safe and under the shared
+# budget ($1 start, $2 cap). Prints the count, or a partial/unknown marker.
+_whatis_dir_count() {
+	local start=$1 cap=$2 dir=$3 rem out n rc
+	shift 3
+	rem=$(_whatis_budget "$start" "$cap") || {
+		printf 'unknown (partial: cap reached)\n'
+		return 0
+	}
+	out=$(timeout "$rem" find "$dir" -xdev -mindepth 1 "$@" -print0 2>/dev/null | tr -dc '\0' | wc -c
+		printf ' %s' "${PIPESTATUS[0]}")
+	out=${out//$'\n'/}
+	n=${out%% *}
+	rc=${out##* }
+	case $n in '' | *[!0-9]*) n=unknown ;; esac
+	case $rc:$n in
+		0:unknown) printf 'unknown\n' ;;
+		0:*) printf '%s\n' "$n" ;;
+		124:unknown) printf 'unknown (partial: timed out)\n' ;;
+		124:*) printf '>=%s (partial: timed out)\n' "$n" ;;
+		1:unknown) printf 'unknown (partial: unreadable entries)\n' ;;
+		1:*) printf '>=%s (partial: unreadable entries)\n' "$n" ;;
+		*) printf 'unknown\n' ;;
+	esac
+}
+
+# Directory details for resolved directory $1: direct children, entries below and
+# total size, all under one shared wall-clock cap (WHATIS_DIR_CAP seconds, private
+# test seam; default 1). A value is exact only if its producer exited 0 in time.
+_whatis_dir_details() {
+	local dir=$1 cap start rem out rc sz
+	if ! command -v timeout >/dev/null 2>&1 || ! command -v find >/dev/null 2>&1; then
+		printf '    entries: totals skipped (timeout or find not available)\n'
+		return 0
+	fi
+	cap=$(_whatis_cap_us "${WHATIS_DIR_CAP-}" 1000000)
+	start=${EPOCHREALTIME//[!0-9]/}
+	printf '    children: %s\n' "$(_whatis_dir_count "$start" "$cap" "$dir" -maxdepth 1)"
+	printf '    entries below: %s\n' "$(_whatis_dir_count "$start" "$cap" "$dir")"
+	command -v du >/dev/null 2>&1 || return 0
+	rem=$(_whatis_budget "$start" "$cap") || {
+		printf '    size: unknown (partial: cap reached)\n'
+		return 0
+	}
+	out=$(timeout "$rem" du -sxb -- "$dir" 2>/dev/null
+		printf ' %s' "$?")
+	rc=${out##* }
+	sz=${out%%[[:space:]]*}
+	case $sz in '' | *[!0-9]*) sz= ;; esac
+	if [ -z "$sz" ]; then
+		if [ "$rc" = 124 ]; then
+			printf '    size: unknown (partial: timed out)\n'
+		else
+			printf '    size: unknown\n'
+		fi
+	elif [ "$rc" = 0 ]; then
+		printf '    size: %s (%s bytes)\n' "$(_whatis_human "$sz")" "$sz"
+	elif [ "$rc" = 124 ]; then
+		printf '    size: >=%s (%s bytes, partial: timed out)\n' "$(_whatis_human "$sz")" "$sz"
+	else
+		printf '    size: >=%s (%s bytes, partial: unreadable entries)\n' "$(_whatis_human "$sz")" "$sz"
+	fi
+}
+
+# First path component of $1, or the first two for an npm @scope/pkg.
+_whatis_pkg_part() {
+	local r=$1 t
+	case $r in
+		@*/*)
+			t=${r#*/}
+			printf '%s/%s\n' "${r%%/*}" "${t%%/*}"
+			;;
+		*) printf '%s\n' "${r%%/*}" ;;
+	esac
+}
+
+# Print where the executable regular file $2 (reached via $1) came from, judged by
+# paths and on-disk metadata only: nothing is executed except `git rev-parse`.
+_whatis_provenance() {
+	local path=$1 tgt=$2 hop1='' c rest bun cargo n line crate='' pfx out rc d pcap rem
+	local -a cands=() files=()
+	case $path in /*) ;; *) path=$PWD/$path ;; esac
+	if [ -L "$path" ]; then
+		hop1=$(readlink -- "$path" 2>/dev/null)
+		case $hop1 in /*) ;; *) hop1=${path%/*}/$hop1 ;; esac
+	fi
+	n=${path##*/}
+	bun=${BUN_INSTALL:-$HOME/.bun}
+	cargo=${CARGO_HOME:-$HOME/.cargo}
+	if [ "${tgt##*/}" = rustup ] && [ "$n" != rustup ]; then
+		printf 'rustup proxy (toolchain-managed)\n'
+		return 0
+	fi
+	cands=("$tgt")
+	[ -n "$hop1" ] && cands+=("$hop1")
+	cands+=("$path")
+	for c in "${cands[@]}"; do
+		case $c in
+			"$HOME"/.local/share/uv/tools/*)
+				rest=${c#"$HOME"/.local/share/uv/tools/}
+				printf 'uv tool %s\n' "${rest%%/*}"
+				return 0
+				;;
+			"$HOME"/.local/share/pipx/venvs/*)
+				rest=${c#"$HOME"/.local/share/pipx/venvs/}
+				printf 'pipx %s\n' "${rest%%/*}"
+				return 0
+				;;
+			"$HOME"/.local/share/claude/versions/*)
+				rest=${c#"$HOME"/.local/share/claude/versions/}
+				printf 'claude native installer %s\n' "${rest%%/*}"
+				return 0
+				;;
+			"$HOME"/.local/opt/*)
+				rest=${c#"$HOME"/.local/opt/}
+				printf 'manual install %s\n' "${rest%%/*}"
+				return 0
+				;;
+			"$bun"/install/global/node_modules/*)
+				rest=${c#"$bun"/install/global/node_modules/}
+				printf 'bun global %s\n' "$(_whatis_pkg_part "$rest")"
+				return 0
+				;;
+			"$bun"/bin/bun)
+				printf 'bun installer\n'
+				return 0
+				;;
+			/snap/*)
+				printf 'snap\n'
+				return 0
+				;;
+			/var/lib/flatpak/exports/* | "$HOME"/.local/share/flatpak/exports/*)
+				printf 'flatpak\n'
+				return 0
+				;;
+			/nix/store/*)
+				printf 'nix\n'
+				return 0
+				;;
+		esac
+		if [ -n "${PIPX_HOME-}" ]; then
+			case $c in "$PIPX_HOME"/venvs/*)
+				rest=${c#"$PIPX_HOME"/venvs/}
+				printf 'pipx %s\n' "${rest%%/*}"
+				return 0
+				;;
+			esac
+		fi
+		for pfx in "${NPM_CONFIG_PREFIX-}" /usr/local "$HOME/.npm-global" "$HOME/.local"; do
+			[ -n "$pfx" ] || continue
+			case $c in "$pfx"/lib/node_modules/*)
+				rest=${c#"$pfx"/lib/node_modules/}
+				printf 'npm global %s\n' "$(_whatis_pkg_part "$rest")"
+				return 0
+				;;
+			esac
+		done
+	done
+	# pip --user: a python-shebang script in ~/.local/bin named by a RECORD entry.
+	case $path in
+		"$HOME"/.local/bin/*)
+			line=
+			[ -f "$path" ] && IFS= read -r line <"$path" 2>/dev/null
+			case $line in
+				'#!'*python*)
+					files=("$HOME"/.local/lib/python*/site-packages/*.dist-info/RECORD)
+					if [ -e "${files[0]}" ]; then
+						pcap=$(_whatis_cap_us "${WHATIS_PIP_CAP-}" 500000)
+						if ! command -v timeout >/dev/null 2>&1 || ! command -v grep >/dev/null 2>&1 ||
+							[ "$pcap" -le 0 ]; then
+							printf 'unknown (pip metadata search over budget)\n'
+							return 0
+						fi
+						rem=$(printf '%d.%06d' $((pcap / 1000000)) $((pcap % 1000000)))
+						out=$(timeout "$rem" grep -l -F -e "/bin/$n," -- "${files[@]}" 2>/dev/null)
+						rc=$?
+						if [ "$rc" = 0 ]; then
+							d=${out%%$'\n'*}
+							d=${d%/RECORD}
+							d=${d##*/}
+							d=${d%.dist-info}
+							printf 'pip --user %s\n' "${d%-*}"
+							return 0
+						elif [ "$rc" != 1 ]; then
+							printf 'unknown (pip metadata search over budget)\n'
+							return 0
+						fi
+					fi
+					;;
+			esac
+			;;
+	esac
+	# cargo install: ~/.cargo/bin/<n>, crate named by .crates.toml when listed.
+	case $path in
+		"$cargo"/bin/*)
+			if [ -r "$cargo/.crates.toml" ]; then
+				while IFS= read -r line; do
+					case $line in
+						'"'*'= ['*'"'"$n"'"'*)
+							crate=${line#\"}
+							crate=${crate%%[ \"]*}
+							break
+							;;
+					esac
+				done <"$cargo/.crates.toml"
+			fi
+			if [ -n "$crate" ]; then
+				printf 'cargo install %s\n' "$crate"
+			else
+				printf 'cargo bin (crate not listed)\n'
+			fi
+			return 0
+			;;
+	esac
+	if command -v git >/dev/null 2>&1; then
+		d=${tgt%/*}
+		out=$(command git -C "${d:-/}" rev-parse --show-toplevel 2>/dev/null) && [ -n "$out" ] && {
+			printf 'in git work tree %s\n' "$out"
+			return 0
+		}
+	fi
+	printf 'unmanaged\n'
+}
+
+# Size, directory totals and provenance for the final target of $1. $2 is 0 when the
+# apt hook already named an owner (no provenance then); $3 is "direct" for operands.
+_whatis_details() {
+	local path=$1 owned=$2 kind=${3-} tgt bytes prov
+	if [ ! -e "$path" ]; then
+		[ -L "$path" ] && printf '    target: unresolved\n'
+		return 0
+	fi
+	tgt=$(readlink -f -- "$path" 2>/dev/null)
+	[ -n "$tgt" ] || return 0
+	if [ -f "$tgt" ]; then
+		if command -v stat >/dev/null 2>&1; then
+			bytes=$(stat -c %s -- "$tgt" 2>/dev/null)
+			case $bytes in
+				'' | *[!0-9]*) ;;
+				*) printf '    size: %s (%s bytes)\n' "$(_whatis_human "$bytes")" "$bytes" ;;
+			esac
+		fi
+		if [ "$owned" != 0 ] && [ -x "$tgt" ]; then
+			prov=$(_whatis_provenance "$path" "$tgt")
+			[ -n "$prov" ] && printf '    installed by: %s\n' "$prov"
+		fi
+	elif [ "$kind" = direct ] && [ -d "$tgt" ]; then
+		_whatis_dir_details "$tgt"
+	fi
+	return 0
+}
+
 # Describe one file path: chain, alternatives, optional file(1), owning package.
 # $1 path, $2 name of the caller's owners array, $3 "direct" for a path argument.
-# Returns 0 when the apt hook reported an owner.
+# Returns 0 when the apt hook reported an owner (details and provenance never change it).
 _whatis_file_hit() {
-	local path=$1 kind=${3-} chain='' hop alt desc
+	local path=$1 kind=${3-} chain='' hop alt desc owned=1
 	local -a hops=()
 	while IFS= read -r hop; do hops+=("$hop"); done < <(_whatis_hops "$path")
 	for hop in "${hops[@]}"; do
@@ -396,13 +683,19 @@ _whatis_file_hit() {
 		fi
 	done
 	if [ "$kind" = direct ] && command -v file >/dev/null 2>&1; then
-		desc=$(file -b -- "$path" 2>/dev/null) && printf '    type: %s\n' "$desc"
+		# -L: describe the final target, not the link (a dangling link keeps the link text).
+		if [ -e "$path" ]; then
+			desc=$(file -bL -- "$path" 2>/dev/null)
+		else
+			desc=$(file -b -- "$path" 2>/dev/null)
+		fi
+		[ -n "$desc" ] && printf '    type: %s\n' "$desc"
 	fi
 	if declare -F _whatis_apt_hook >/dev/null; then
-		_whatis_apt_hook owner "$2" "${hops[@]}"
-	else
-		return 1
+		_whatis_apt_hook owner "$2" "${hops[@]}" && owned=0
 	fi
+	_whatis_details "$path" "$owned" "$kind"
+	return "$owned"
 }
 
 whatis() {
