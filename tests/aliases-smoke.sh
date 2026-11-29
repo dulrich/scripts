@@ -300,7 +300,7 @@ exit 0'
 _stub "$wt/stubs/update-alternatives" '[ "$1 $2" = "--query mytool" ] && printf "Name: mytool\nStatus: manual\n"; exit 0'
 _stub "$wt/stubs/man" '[ "$1 $2" = "-f mytool" ] && { echo "mytool (1) - a stub tool"; exit 0; }; echo "nothing appropriate" >&2; exit 16'
 _stub "$wt/stubs_af/apt-file" 'case $STUB_APT_FILE in
-index) case $3 in *remotebin*) echo "remotepkg: /usr/bin/remotebin"; exit 0 ;; esac; exit 1 ;;
+index) case $3 in *remotebin*) echo "remotepkg: /usr/bin/remotebin"; exit 0 ;; *nearbin*) echo "nearpkg: /usr/bin/nearbin-extra"; exit 0 ;; esac; exit 1 ;;
 *) echo "E: The cache is empty. You need to run apt-file update first." >&2; exit 1 ;;
 esac'
 printf '#!/bin/sh\n:\n' > "$wt/fx1/dup"
@@ -369,6 +369,9 @@ assert_not_contains "$wt_out" 'is not installed' 'the no-index line is not the a
 
 STUB_APT_FILE=index wt_run af remotebin
 assert_contains "$wt_out" 'uninstalled binary: remotepkg provides /usr/bin/remotebin' 'apt-file with an index reports a match'
+
+STUB_APT_FILE=index wt_run af nearbin
+assert_contains "$wt_out" "uninstalled-binary search: no matches" "apt-file near-miss substring hits are no match, not a missing index"
 
 wt_run '' "$wt/fx1/dup" "$wt/missing-path"
 assert_contains "$wt_out" "file: $wt/fx1/dup" 'a found direct path is described'

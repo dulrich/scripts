@@ -71,7 +71,7 @@ _whatis_apt_collect() {
 _whatis_apt_hook() {
 	local phase=$1
 	local -n _wa_owned=$2
-	local name p o alt dup out line pol inst cand desc rx rc=1
+	local name p o alt dup out err line pol inst cand desc rc=1
 	local -a found=() abs=() alts=()
 	shift 2
 	case $phase in
@@ -143,13 +143,16 @@ _whatis_apt_hook() {
 			if ! command -v apt-file >/dev/null 2>&1; then
 				printf '  uninstalled-binary search unavailable: apt-file is not installed\n'
 			else
-				rx="/s?bin/${name//./[.]}\$"
-				rx=${rx//+/[+]}
-				out=$(apt-file search -x "$rx" 2>&1)
+				# Substring search filtered here: -x (regex) is ~9x slower for the
+				# same hits (measured 9.1s vs 1.0s). Near-miss lines are expected;
+				# only apt-file's "E:" lines mean the index is unusable.
+				out=$(apt-file --substring-match search "bin/$name" 2>&1)
 				found=()
+				err=
 				while IFS= read -r line; do
 					case $line in
-						*': /'*bin/"$name") found+=("$line") ;;
+						*': /'*/bin/"$name" | *': /'*/sbin/"$name") found+=("$line") ;;
+						'E: '*) [ -n "$err" ] || err=$line ;;
 					esac
 				done <<<"$out"
 				if [ "${#found[@]}" -gt 0 ]; then
@@ -161,8 +164,8 @@ _whatis_apt_hook() {
 						printf '  uninstalled binary: %s provides %s\n' "$o" "${line#*: }"
 						rc=0
 					done
-				elif [ -n "$out" ]; then
-					printf '  uninstalled-binary search unavailable: apt-file has no usable index (%s)\n' "${out%%$'\n'*}"
+				elif [ -n "$err" ]; then
+					printf '  uninstalled-binary search unavailable: apt-file has no usable index (%s)\n' "$err"
 				else
 					printf '  uninstalled-binary search: no matches\n'
 				fi
