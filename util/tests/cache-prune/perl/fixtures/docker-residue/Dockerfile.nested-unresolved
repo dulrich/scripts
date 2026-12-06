@@ -1,0 +1,3 @@
+# An ARG default naming an ARG that is never declared: the FROM using it fails closed.
+ARG BASE=example/base:${NEVER_DECLARED}
+FROM ${BASE}

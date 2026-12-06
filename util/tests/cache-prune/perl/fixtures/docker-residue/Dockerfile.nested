@@ -1,0 +1,7 @@
+# ARG defaults that interpolate earlier ARGs, as llama.cpp's CUDA Dockerfile does.
+ARG UBUNTU_VERSION=22.04
+ARG CUDA_VERSION=12.4.1
+ARG BASE_RUN=docker.io/nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu${UBUNTU_VERSION}
+ARG BASE_LATE=example/late:${DECLARED_LATER}
+FROM ${BASE_RUN} AS run
+FROM run AS app

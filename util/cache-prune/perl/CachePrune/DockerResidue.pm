@@ -409,6 +409,13 @@ sub dockerfile_bases {
                 $value =~ s/[[:space:]].*//s;
                 $value =~ s/^"//;
                 $value =~ s/"\z//;
+                # A default may reference earlier ARGs (Docker expands it at
+                # declaration, build args winning); kept raw when it cannot be
+                # expanded, so a FROM that uses it still fails closed.
+                if (unresolved_ref($value)) {
+                    my $expanded = subst_args($value, $args, \%vars);
+                    $value = $expanded if defined $expanded;
+                }
                 # An ARG re-declared without a default inside a stage keeps
                 # the global value; only a default sets it.
                 $vars{$name} = $value;

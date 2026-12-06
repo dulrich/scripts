@@ -307,6 +307,9 @@ is_eq('ghcr.io/example/webapp:v0.11.4-slim', field($build_doc->('Dockerfile.over
 is_eq('example/upstream:9', field($build_doc->('Dockerfile.overlay', '{"UPSTREAM":"example/upstream:9"}'), 'base_refs'), 'a compose build arg overrides the ARG default');
 is_eq("alpine:latest\ngolang:1.26.7-trixie", field($build_doc->('Dockerfile.multistage'), 'base_refs'), 'stage names and scratch are never image refs; --platform is skipped');
 is_eq("Dockerfile unreadable or unresolved FROM: $FIXD/Dockerfile.unresolved", field($build_doc->('Dockerfile.unresolved'), 'image_error'), 'an unresolvable FROM variable fails closed');
+is_eq('docker.io/nvidia/cuda:12.4.1-runtime-ubuntu22.04', field($build_doc->('Dockerfile.nested'), 'base_refs'), 'an ARG default interpolating earlier ARGs feeds FROM');
+is_eq('docker.io/nvidia/cuda:12.8.0-runtime-ubuntu22.04', field($build_doc->('Dockerfile.nested', '{"CUDA_VERSION":"12.8.0"}'), 'base_refs'), 'a compose build arg overrides an ARG that another ARG default interpolates');
+is_eq("Dockerfile unreadable or unresolved FROM: $FIXD/Dockerfile.nested-unresolved", field($build_doc->('Dockerfile.nested-unresolved'), 'image_error'), 'an ARG default naming an undeclared ARG still fails closed when a FROM uses it');
 is_eq("Dockerfile unreadable or unresolved FROM: $FIXD/Dockerfile.absent", field($build_doc->('Dockerfile.absent'), 'image_error'), 'an unreadable Dockerfile fails closed');
 is_eq('null', field($build_doc->('Dockerfile.overlay', '{"GIT_SHA":"${X:-unknown}"}'), 'image_error'), 'an unresolved build arg that no FROM uses does not fail');
 
