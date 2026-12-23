@@ -62,6 +62,28 @@ else
 	ok "confirm at EOF answers no"
 fi
 
+for answer in '' y yes; do
+	if printf '%s\n' "$answer" | perl -e 'require $ARGV[0]; exit(main::confirm("Q?", 1) ? 0 : 1)' "$PROG" 2>/dev/null; then
+		ok "default-yes confirm accepts <$answer>"
+	else
+		bad "default-yes confirm accepts <$answer>"
+	fi
+done
+for answer in n no maybe; do
+	if printf '%s\n' "$answer" | perl -e 'require $ARGV[0]; exit(main::confirm("Q?", 1) ? 0 : 1)' "$PROG" 2>/dev/null; then
+		bad "default-yes confirm rejects <$answer>"
+	else
+		ok "default-yes confirm rejects <$answer>"
+	fi
+done
+if perl -e 'require $ARGV[0]; exit(main::confirm("Q?", 1) ? 0 : 1)' "$PROG" </dev/null 2>/dev/null; then
+	bad "default-yes confirm at EOF answers no"
+else
+	ok "default-yes confirm at EOF answers no"
+fi
+assert_eq "Q? [Y/n] " "$(perl -e 'require $ARGV[0]; main::confirm("Q?", 1)' "$PROG" 2>&1 </dev/null)" "default-yes confirm shows [Y/n]"
+assert_eq "Q? [y/N] " "$(perl -e 'require $ARGV[0]; main::confirm("Q?")' "$PROG" 2>&1 </dev/null)" "default-no confirm shows [y/N]"
+
 # ---- --report as a subprocess ------------------------------------------------
 # stdin/stdout are redirected, so neither is a terminal: proves no TTY is needed and
 # that stdout carries the JSON object alone. apt/apt-get/dpkg-query are PATH stubs.

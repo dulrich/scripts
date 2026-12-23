@@ -17,7 +17,7 @@
 # Kernel cleanup keeps the newest $KEEP_NEWEST_KERNELS images plus the running one; purged headers bring the linux-headers-*-common and linux-kbuild-* packages named in their dpkg Depends (never one a retained headers package also depends on), and once the newest kernel is running the fallback kernels lose their headers too (image and modules kept). The purge runs only if `apt-get -s purge` removes exactly the listed packages; kernel_purge_plan() is the read-only derivation. A closing print-only NEXT STEPS block reports a pending reboot and the kernel purge predicted for after it.
 #
 # Kernel and bootloader package hooks own initramfs/GRUB regeneration; this program deliberately
-# does not retry or repair those hooks. Every destructive step requires its own explicit confirm.
+# does not retry or repair those hooks. Every destructive step requires its own confirm (EOF is always no).
 #
 # Structure: stage subs run_upgrade, run_full_upgrade, run_kernel_cleanup, run_autoremove,
 # run_rc_kernel_cleanup, run_apt_cache_cleanup, run_journal_cleanup, then the print-only run_next_steps; run_report for --report.
@@ -108,12 +108,16 @@ sub die_exit {
 	exit($rc || 1);
 }
 
+# confirm($prompt, $default_yes): a bare Enter takes the default (no unless $default_yes); EOF is
+# always no, so a closed stdin never runs a destructive step.
 sub confirm {
-	my $prompt = defined $_[0] ? $_[0] : 'Continue?';
-	print STDERR "$prompt [y/N] ";
+	my ($prompt, $default_yes) = @_;
+	$prompt = 'Continue?' unless defined $prompt;
+	print STDERR "$prompt ", ($default_yes ? '[Y/n]' : '[y/N]'), ' ';
 	my $reply = <STDIN>;
 	return 0 unless defined $reply;
 	chomp $reply;
+	return 1 if $default_yes && $reply eq '';
 	return $reply =~ /\A(?:y|Y|yes|YES)\z/ ? 1 : 0;
 }
 
@@ -492,7 +496,7 @@ sub run_apt_cache_cleanup {
 	print "$sim\n";
 	if (!archive_transaction_has_changes($sim)) {
 		print "No cached .debs eligible for autoclean.\n";
-	} elsif (confirm('Remove cached .debs that can no longer be downloaded?')) {
+	} elsif (confirm('Remove cached .debs that can no longer be downloaded?', 1)) {
 		must_run('apt-get', '-y', 'autoclean');
 	} else {
 		print "Skipping autoclean.\n";
@@ -506,8 +510,16 @@ sub run_apt_cache_cleanup {
 	return 1;
 }
 
+# The first systemd-style size in $text (`633.4M`, `1.2G`, `512B`; 1024-based) in bytes, or undef.
+sub size_bytes {
+	my ($text) = @_;
+	return undef unless $text =~ /(?<![\w.])(\d+(?:\.\d+)?)([BKMGT])\b/;
+	return $1 * 1024 ** index('BKMGT', $2);
+}
+
 # systemd's journal is root-owned log residue, like the apt archive. `--vacuum-size` removes only
-# archived journal files (never the active one), oldest first; hosts without journald skip.
+# archived journal files (never the active one), oldest first; hosts without journald skip. The
+# confirm defaults to yes only when the journal is over the cap; an unparsed usage keeps the no.
 sub run_journal_cleanup {
 	section('Journal cleanup');
 	if (!have_cmd('journalctl')) {
@@ -520,7 +532,9 @@ sub run_journal_cleanup {
 		return 1;
 	}
 	print "$usage\n";
-	if (confirm("Vacuum archived journal files down to $JOURNAL_VACUUM_SIZE?")) {
+	my ($used, $cap) = (size_bytes($usage), size_bytes($JOURNAL_VACUUM_SIZE));
+	my $over = defined $used && defined $cap && $used > $cap;
+	if (confirm("Vacuum archived journal files down to $JOURNAL_VACUUM_SIZE?", $over)) {
 		must_run('journalctl', "--vacuum-size=$JOURNAL_VACUUM_SIZE");
 	} else {
 		print "Skipping journal cleanup.\n";

@@ -24,6 +24,7 @@ sub contains { my ($needle, @list) = @_; return scalar grep { $_ eq $needle } @l
 our %CAPTURE;     # command name -> sub(@args) returning (out, rc)
 our @RUN_LOG;     # "name args" for every non-compare cmd_run
 our @CONFIRMS;    # queue of 1/0 answers; empty queue answers no
+our @DEFAULTS;    # the default (1 yes / 0 no) each confirm was asked with, in order
 our %HAVE = (journalctl => 1);
 my $real_run = \&main::cmd_run;
 *main::cmd_capture = sub {
@@ -37,7 +38,7 @@ my $real_run = \&main::cmd_run;
 	return 0;
 };
 *main::have_cmd = sub { return $HAVE{$_[0]}; };
-*main::confirm = sub { return @CONFIRMS ? shift @CONFIRMS : 0; };
+*main::confirm = sub { push @DEFAULTS, $_[1] ? 1 : 0; return @CONFIRMS ? shift @CONFIRMS : 0; };
 sub quiet { my ($code) = @_; open(my $o, '>&', \*STDOUT); open(my $e, '>&', \*STDERR); open(STDOUT, '>', '/dev/null'); open(STDERR, '>', '/dev/null'); my @r = $code->(); open(STDOUT, '>&', $o); open(STDERR, '>&', $e); return @r; }
 sub run_log { return join '', map { "$_|" } @RUN_LOG; }
 
@@ -90,7 +91,7 @@ falsy('ordinary orphan is not boot critical', main::is_boot_critical_package('or
 
 our $SIM = '';
 $CAPTURE{'apt-get'} = sub { return ($SIM, 0); };
-sub stage { my ($sub, $sim, @answers) = @_; $SIM = $sim; @RUN_LOG = (); @CONFIRMS = @answers; quiet($sub); return run_log(); }
+sub stage { my ($sub, $sim, @answers) = @_; $SIM = $sim; @RUN_LOG = (); @DEFAULTS = (); @CONFIRMS = @answers; quiet($sub); return run_log(); }
 is_eq('', stage(\&main::run_full_upgrade, "Inst package-a\nRemv linux-image-6.1.0-1-amd64", 1), 'full-upgrade is blocked for kernel removal');
 is_eq('apt-get -y full-upgrade|', stage(\&main::run_full_upgrade, "Inst package-a\nRemv obsolete-library", 1), 'approved benign full-upgrade runs once');
 is_eq('', stage(\&main::run_full_upgrade, "Inst package-a\nRemv obsolete-library", 0), 'declined full-upgrade does not execute');
@@ -180,6 +181,7 @@ is_eq('', stage(\&main::run_apt_cache_cleanup, $DEL, 0, 0), 'declined autoclean 
 my $log = stage(\&main::run_apt_cache_cleanup, $DEL, 1, 0);
 ($log eq 'apt-get -y autoclean|') ? ok('clean runs only after its own separate confirm') : bad("clean must not run before its own separate confirm (log: $log)");
 is_eq('apt-get -y autoclean|apt-get -y clean|', stage(\&main::run_apt_cache_cleanup, $DEL, 1, 1), 'confirming both runs autoclean then clean, in that order');
+is_eq('1,0', join(',', @DEFAULTS), 'autoclean defaults to yes, the full cache clear to no');
 $CAPTURE{du} = sub { return ('du: cannot access', 1); };
 is_eq('', stage(\&main::run_apt_cache_cleanup, $DEL, 1, 1), 'unreadable archive footprint skips the stage even when confirm would accept');
 
@@ -189,6 +191,11 @@ our $JRC = 0;
 $CAPTURE{journalctl} = sub { return ('Archived and active journals take up 633.4M in the file system.', $JRC); };
 is_eq('', stage(\&main::run_journal_cleanup, '', 0), 'declined journal vacuum executes nothing');
 is_eq('journalctl --vacuum-size=200M|', stage(\&main::run_journal_cleanup, '', 1), 'confirmed journal vacuum runs --vacuum-size at the cap exactly once');
+for my $c (['633.4M', 1], ['1.2G', 1], ['200.1M', 1], ['200M', 0], ['194.5M', 0], ['512B', 0], ['an unknown amount', 0]) {
+	$CAPTURE{journalctl} = sub { return ("Archived and active journals take up $c->[0] in the file system.", $JRC); };
+	stage(\&main::run_journal_cleanup, '', 0);
+	is_eq($c->[1], join(',', @DEFAULTS), "journal vacuum default at $c->[0] is " . ($c->[1] ? 'yes' : 'no'));
+}
 $JRC = 1;
 is_eq('', stage(\&main::run_journal_cleanup, '', 1), 'unreadable journal usage skips the vacuum even when confirm would accept');
 $JRC = 0;
