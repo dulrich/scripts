@@ -1,7 +1,7 @@
 #!/bin/sh
 # util-complete: yes
 # CC0: This work has been marked as dedicated to the public domain.
-# debian-maintenance.sh: dash shim for `util debian-maintenance [--report]`.
+# debian-maintenance.sh: dash shim for `util debian-maintenance [--yes|--report]`.
 # It owns --help and --build/--version, then execs the perl program
 # util/debian-maintenance/debian-maintenance.pl (whose header documents the implementation),
 # passing its own resolved path in DEBIAN_MAINTENANCE_SHIM for sudo self-elevation.
@@ -14,11 +14,11 @@ case $_shguard_m in
 esac
 # <<< shguard
 # completion protocol (util/AGENTS.md): answered in the shim, perl never starts
-if [ "${1-}" = --complete ]; then printf '%s\n' --report --help; exit 0; fi
+if [ "${1-}" = --complete ]; then printf '%s\n' --yes --report --help; exit 0; fi
 set -eu
 for _a in "$@"; do case "$_a" in --help|-h)
-	printf 'usage: %s [--report]\n' "${0##*/}"
-	printf '%s\n' 'Interactive APT maintenance (root, TTY); --report prints a read-only JSON posture report.'
+	printf 'usage: %s [--yes|--report]\n' "${0##*/}"
+	printf '%s\n' "Interactive APT maintenance (root, TTY); --yes takes every prompt's default (root, no TTY needed); --report prints a read-only JSON posture report."
 	exit 0;; esac; done
 self=$(readlink -f "$0")
 here=$(dirname "$self")

@@ -43,7 +43,7 @@ tests/                the shell gate and the repo-level smoke suites
 ## Tools
 
 - `util cache-prune` - report and prune rebuildable language-runtime caches (uv, npm, docker, pip, bun, cargo) and the home trash: [util/cache-prune/README.md](util/cache-prune/README.md)
-- `util debian-maintenance` - root-run interactive APT maintenance, plus a read-only JSON `--report`: [util/debian-maintenance/README.md](util/debian-maintenance/README.md)
+- `util debian-maintenance` - root-run interactive APT maintenance, with `--yes` to take every default and a read-only JSON `--report`: [util/debian-maintenance/README.md](util/debian-maintenance/README.md)
 - `util battery` - read-only sysfs battery report: charge, health, draw and time to full or empty; `--brief` prints one line
 - `util ip` - the machine's real IP addresses, hiding loopback and container interfaces; `--public` adds the public address
 - `util dotfiles` - dotfile management across machines through a meta repository (add, backup, list, restore, snapshot, status)

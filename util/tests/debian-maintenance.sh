@@ -82,6 +82,8 @@ else
 	ok "default-yes confirm at EOF answers no"
 fi
 assert_eq "Q? [Y/n] " "$(perl -e 'require $ARGV[0]; main::confirm("Q?", 1)' "$PROG" 2>&1 </dev/null)" "default-yes confirm shows [Y/n]"
+assert_eq "Q? [Y/n] yes (--yes)|1" "$(printf 'n\n' | perl -e 'require $ARGV[0]; $main::ASSUME_DEFAULTS = 1; print STDOUT main::confirm("Q?", 1)' "$PROG" 2>&1 | tr '\n' '|')" "--yes answers a default-yes confirm yes, without reading stdin"
+assert_eq "Q? [y/N] no (--yes)|0" "$(printf 'y\n' | perl -e 'require $ARGV[0]; $main::ASSUME_DEFAULTS = 1; print STDOUT main::confirm("Q?")' "$PROG" 2>&1 | tr '\n' '|')" "--yes answers a default-no confirm no, without reading stdin"
 assert_eq "Q? [y/N] " "$(perl -e 'require $ARGV[0]; main::confirm("Q?")' "$PROG" 2>&1 </dev/null)" "default-no confirm shows [y/N]"
 
 # ---- --report as a subprocess ------------------------------------------------
@@ -152,17 +154,17 @@ else
 fi
 USAGE_STDERR=$(PATH="$STUBS:$PATH" sh "$SHIM" --bogus </dev/null 2>&1 >/dev/null || true)
 case "$USAGE_STDERR" in
-	*"usage: "*"[--report]"*) ok "the usage message advertises the optional --report argument" ;;
-	*) bad "the usage message advertises the optional --report argument (got <$USAGE_STDERR>)" ;;
+	*"usage: "*"[--yes|--report]"*) ok "the usage message advertises --yes and --report" ;;
+	*) bad "the usage message advertises --yes and --report (got <$USAGE_STDERR>)" ;;
 esac
-if PATH="$STUBS:$PATH" sh "$SHIM" --report --report </dev/null >/dev/null 2>&1; then
-	bad "more than one argument is a usage error"
-else
-	ok "more than one argument is a usage error"
-fi
+for pair in '--report --report' '--yes --report' '--yes --yes'; do
+	# shellcheck disable=SC2086  # two arguments on purpose
+	PATH="$STUBS:$PATH" sh "$SHIM" $pair </dev/null >/dev/null 2>&1 && rc=0 || rc=$?
+	assert_eq 2 "$rc" "more than one argument is a usage error ($pair)"
+done
 HELP_OUT=$(sh "$SHIM" --help </dev/null 2>/dev/null) && rc=0 || rc=$?
 case "$rc:$HELP_OUT" in
-	"0:usage: debian-maintenance.sh [--report]"*) ok "--help prints usage on stdout and exits 0" ;;
+	"0:usage: debian-maintenance.sh [--yes|--report]"*) ok "--help prints usage on stdout and exits 0" ;;
 	*) bad "--help prints usage on stdout and exits 0 (got <$rc:$HELP_OUT>)" ;;
 esac
 
@@ -180,6 +182,8 @@ else
 	SHIM_ABS=$(readlink -f "$SHIM")
 	SUDO_OUT=$(PATH="$SANDBOX/sudo:$PATH" sh "$SHIM" </dev/null 2>&1)
 	assert_eq "SUDO -- $SHIM_ABS" "$SUDO_OUT" "a non-root run re-execs the absolute shim path under sudo"
+	SUDO_OUT=$(PATH="$SANDBOX/sudo:$PATH" sh "$SHIM" --yes </dev/null 2>&1)
+	assert_eq "SUDO -- $SHIM_ABS --yes" "$SUDO_OUT" "a non-root --yes run keeps the flag under sudo"
 	mkdir -p "$SANDBOX/empty"
 	PERL_BIN=$(command -v perl)
 	NOSUDO_ERR=$(DEBIAN_MAINTENANCE_SHIM="$SHIM_ABS" PATH="$SANDBOX/empty" "$PERL_BIN" "$PROG" </dev/null 2>&1 || true)
@@ -193,7 +197,8 @@ fi
 echo "[completion] the shim answers --complete without starting perl"
 mkdir -p "$SANDBOX/noperl"; ln -s "$(command -v realpath)" "$SANDBOX/noperl/realpath"
 SH_BIN=$(command -v sh)
-assert_eq "--report
+assert_eq "--yes
+--report
 --help" "$(PATH="$SANDBOX/noperl" "$SH_BIN" "$SHIM" --complete 1 "")" "--complete lists the documented flags"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"

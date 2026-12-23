@@ -6,9 +6,11 @@
 # the dash shim util/debian-maintenance.sh owns --help/--build/--version and execs this file.
 #
 # Invocation:
-#   util/debian-maintenance.sh [--report]        (shim; sets DEBIAN_MAINTENANCE_SHIM to its own resolved path)
+#   util/debian-maintenance.sh [--yes|--report]  (shim; sets DEBIAN_MAINTENANCE_SHIM to its own resolved path)
 #   perl - --report < debian-maintenance.pl      (pipe; the fleet host scanner runs it this way on remote nodes)
 # --report needs nothing beside this source: no $0, no sibling files, no root, no TTY.
+# --yes gives every confirm its default answer, so it does what pressing Enter throughout would. It needs root but no
+# TTY, keeps locally changed config files, never reboots, and lists what it left for a manual run (section SKIPPED).
 #
 # Self-elevation: a non-root interactive run re-execs `sudo -- $DEBIAN_MAINTENANCE_SHIM` (the shim's
 # absolute path, so `util debian-maintenance` works unprefixed); without the env var it re-execs
@@ -17,7 +19,7 @@
 # Kernel cleanup keeps the newest $KEEP_NEWEST_KERNELS images plus the running one; purged headers bring the linux-headers-*-common and linux-kbuild-* packages named in their dpkg Depends (never one a retained headers package also depends on), and once the newest kernel is running the fallback kernels lose their headers too (image and modules kept). The purge runs only if `apt-get -s purge` removes exactly the listed packages; kernel_purge_plan() is the read-only derivation. A closing print-only NEXT STEPS block reports a pending reboot and the kernel purge predicted for after it.
 #
 # Kernel and bootloader package hooks own initramfs/GRUB regeneration; this program deliberately
-# does not retry or repair those hooks. Every destructive step requires its own confirm (EOF is always no).
+# does not retry or repair those hooks. Every destructive step has its own confirm (EOF is always no).
 #
 # Structure: stage subs run_upgrade, run_full_upgrade, run_kernel_cleanup, run_autoremove,
 # run_rc_kernel_cleanup, run_apt_cache_cleanup, run_journal_cleanup, then the print-only run_next_steps; run_report for --report.
@@ -31,6 +33,9 @@ use JSON::PP ();
 
 our $KEEP_NEWEST_KERNELS = 2;
 our $JOURNAL_VACUUM_SIZE = '200M';
+our $ASSUME_DEFAULTS = 0;    # --yes
+our @APT_OPTS;               # extra apt-get options for the applying calls (set by --yes)
+our @SKIPPED;                # work left undone that a manual run should review
 our $APT_LISTS_DIR = '/var/lib/apt/lists';
 our $ARCHIVE_DIR = '/var/cache/apt/archives';
 our $REBOOT_REQUIRED_FILE = '/var/run/reboot-required';
@@ -89,6 +94,9 @@ sub must_run {
 	return 1;
 }
 
+# Every apt-get call that changes the host.
+sub apt_apply { return must_run('apt-get', '-y', @APT_OPTS, @_); }
+
 sub must_capture {
 	my @cmd = @_;
 	my ($out, $rc) = cmd_capture('keep', @cmd);
@@ -109,16 +117,29 @@ sub die_exit {
 }
 
 # confirm($prompt, $default_yes): a bare Enter takes the default (no unless $default_yes); EOF is
-# always no, so a closed stdin never runs a destructive step.
+# always no, so a closed stdin never runs a destructive step. Under --yes the default is the answer
+# and stdin is not read.
 sub confirm {
 	my ($prompt, $default_yes) = @_;
 	$prompt = 'Continue?' unless defined $prompt;
 	print STDERR "$prompt ", ($default_yes ? '[Y/n]' : '[y/N]'), ' ';
+	if ($ASSUME_DEFAULTS) {
+		print STDERR $default_yes ? "yes (--yes)\n" : "no (--yes)\n";
+		return $default_yes ? 1 : 0;
+	}
 	my $reply = <STDIN>;
 	return 0 unless defined $reply;
 	chomp $reply;
 	return 1 if $default_yes && $reply eq '';
 	return $reply =~ /\A(?:y|Y|yes|YES)\z/ ? 1 : 0;
+}
+
+# Print why a step was left undone and remember it for the --yes summary.
+sub skip_for_review {
+	my ($what) = @_;
+	print "Skipping $what\n";
+	push @SKIPPED, $what;
+	return 1;
 }
 
 sub lines_of { my ($text) = @_; return grep { $_ ne '' } split /\n/, (defined $text ? $text : ''); }
@@ -189,8 +210,8 @@ sub run_upgrade {
 		print "No upgradeable packages.\n";
 		return 1;
 	}
-	if (confirm('Apply package upgrades?')) {
-		must_run('apt-get', '-y', 'upgrade', '--with-new-pkgs');
+	if (confirm('Apply package upgrades?', 1)) {
+		apt_apply('upgrade', '--with-new-pkgs');
 	} else {
 		print "Skipping package upgrades.\n";
 	}
@@ -207,11 +228,12 @@ sub run_full_upgrade {
 	}
 	my @removals = extract_removals($sim);
 	if (@removals && !validate_no_boot_removals(@removals)) {
-		print "Skipping full-upgrade: boot-critical package removal requires manual review.\n";
-		return 1;
+		return skip_for_review('full-upgrade: boot-critical package removal requires manual review.');
 	}
-	if (confirm('Apply the reviewed full-upgrade transaction?')) {
-		must_run('apt-get', '-y', 'full-upgrade');
+	if (confirm('Apply the reviewed full-upgrade transaction?', !@removals)) {
+		apt_apply('full-upgrade');
+	} elsif ($ASSUME_DEFAULTS) {
+		skip_for_review('full-upgrade: it would remove ' . join(' ', @removals));
 	} else {
 		print "Skipping full-upgrade.\n";
 	}
@@ -405,11 +427,10 @@ sub run_kernel_cleanup {
 		return 1;
 	}
 	if (unexpected_purge_removals(@purge)) {
-		print "Skipping kernel cleanup: the purge transaction removes unlisted packages; manual review required.\n";
-		return 1;
+		return skip_for_review('kernel cleanup: the purge transaction removes unlisted packages; manual review required.');
 	}
-	if (confirm('Purge the listed kernel packages?')) {
-		must_run('apt-get', '-y', 'purge', @purge);
+	if (confirm('Purge the listed kernel packages?', 1)) {
+		apt_apply('purge', @purge);
 	} else {
 		print "Skipping kernel cleanup.\n";
 	}
@@ -420,17 +441,18 @@ sub run_autoremove {
 	section('Autoremove review');
 	my $sim = must_capture('apt-get', '-s', 'autoremove', '--purge');
 	print "$sim\n";
-	my @removals = extract_removals($sim);
+	my @removals = extract_purge_removals($sim);    # --purge prints `Purg`, not `Remv`
 	if (!@removals) {
 		print "No autoremove candidates detected.\n";
 		return 1;
 	}
 	if (!validate_no_boot_removals(@removals)) {
-		print "Skipping autoremove: boot-critical package removal requires manual review.\n";
-		return 1;
+		return skip_for_review('autoremove: boot-critical package removal requires manual review.');
 	}
 	if (confirm('Run the reviewed autoremove transaction?')) {
-		must_run('apt-get', '-y', 'autoremove', '--purge');
+		apt_apply('autoremove', '--purge');
+	} elsif ($ASSUME_DEFAULTS) {
+		skip_for_review('autoremove: it would purge ' . join(' ', @removals));
 	} else {
 		print "Skipping autoremove.\n";
 	}
@@ -476,7 +498,7 @@ sub run_rc_kernel_cleanup {
 	}
 	printf "Kernel packages already removed, config files left behind (%d):\n", scalar @rc;
 	print "  $_\n" for @rc;
-	if (confirm('Purge the listed rc-state kernel packages?')) {
+	if (confirm('Purge the listed rc-state kernel packages?', 1)) {
 		must_run('dpkg', '--purge', @rc);
 	} else {
 		print "Skipping rc-state kernel purge.\n";
@@ -497,13 +519,13 @@ sub run_apt_cache_cleanup {
 	if (!archive_transaction_has_changes($sim)) {
 		print "No cached .debs eligible for autoclean.\n";
 	} elsif (confirm('Remove cached .debs that can no longer be downloaded?', 1)) {
-		must_run('apt-get', '-y', 'autoclean');
+		apt_apply('autoclean');
 	} else {
 		print "Skipping autoclean.\n";
 	}
 	# Independent of stage one: a "no" here is normal and leaves stage one's result intact.
 	if (confirm('Also clear ALL cached .debs (forces re-download on next install)?')) {
-		must_run('apt-get', '-y', 'clean');
+		apt_apply('clean');
 	} else {
 		print "Skipping full cache clear.\n";
 	}
@@ -539,6 +561,16 @@ sub run_journal_cleanup {
 	} else {
 		print "Skipping journal cleanup.\n";
 	}
+	return 1;
+}
+
+# --yes only: what this run left for a manual one. The full .deb cache clear is optional, never listed.
+sub run_skipped_summary {
+	return 1 unless $ASSUME_DEFAULTS;
+	section('SKIPPED');
+	print "Nothing skipped.\n" unless @SKIPPED;
+	print "OPEN: $_\n" for @SKIPPED;
+	print 'To review, run without --yes: ' . next_steps_command() . "\n" if @SKIPPED;
 	return 1;
 }
 
@@ -646,7 +678,7 @@ sub run_report {
 	return 1;
 }
 
-sub usage_error { die_exit(2, 'usage: ' . program_name() . ' [--report]'); }
+sub usage_error { die_exit(2, 'usage: ' . program_name() . ' [--yes|--report]'); }
 
 sub main {
 	my @args = @_;
@@ -656,19 +688,25 @@ sub main {
 		if ($a eq '--help' || $a eq '-h') {
 			my $name = program_name();
 			$name =~ s{.*/}{};
-			print "usage: $name [--report]\n";
-			print "Interactive APT maintenance (root, TTY); --report prints a read-only JSON posture report.\n";
+			print "usage: $name [--yes|--report]\n";
+			print "Interactive APT maintenance (root, TTY); --yes takes every prompt's default (root, no TTY needed); --report prints a read-only JSON posture report.\n";
 			return 0;
 		}
 	}
 	usage_error() if @args > 1;
-	if (@args == 1) {
-		usage_error() unless $args[0] eq '--report';
+	if (@args && $args[0] eq '--report') {
 		run_report();
 		return 0;
 	}
+	usage_error() if @args && $args[0] ne '--yes';
 	require_root(@args);
-	require_tty();
+	if (@args) {
+		$ASSUME_DEFAULTS = 1;
+		$ENV{DEBIAN_FRONTEND} = 'noninteractive';
+		@APT_OPTS = ('-o', 'Dpkg::Options::=--force-confdef', '-o', 'Dpkg::Options::=--force-confold');
+	} else {
+		require_tty();
+	}
 
 	section('APT update');
 	must_run('apt-get', 'update');
@@ -681,6 +719,7 @@ sub main {
 	run_rc_kernel_cleanup();
 	run_apt_cache_cleanup();
 	run_journal_cleanup();
+	run_skipped_summary();
 	run_next_steps();
 	return 0;
 }

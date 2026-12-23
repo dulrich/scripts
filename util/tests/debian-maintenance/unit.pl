@@ -38,7 +38,8 @@ my $real_run = \&main::cmd_run;
 	return 0;
 };
 *main::have_cmd = sub { return $HAVE{$_[0]}; };
-*main::confirm = sub { push @DEFAULTS, $_[1] ? 1 : 0; return @CONFIRMS ? shift @CONFIRMS : 0; };
+my $real_confirm = \&main::confirm;
+*main::confirm = sub { push @DEFAULTS, $_[1] ? 1 : 0; return $real_confirm->(@_) if $main::ASSUME_DEFAULTS; return @CONFIRMS ? shift @CONFIRMS : 0; };
 sub quiet { my ($code) = @_; open(my $o, '>&', \*STDOUT); open(my $e, '>&', \*STDERR); open(STDOUT, '>', '/dev/null'); open(STDERR, '>', '/dev/null'); my @r = $code->(); open(STDOUT, '>&', $o); open(STDERR, '>&', $e); return @r; }
 sub run_log { return join '', map { "$_|" } @RUN_LOG; }
 
@@ -95,10 +96,16 @@ sub stage { my ($sub, $sim, @answers) = @_; $SIM = $sim; @RUN_LOG = (); @DEFAULT
 is_eq('', stage(\&main::run_full_upgrade, "Inst package-a\nRemv linux-image-6.1.0-1-amd64", 1), 'full-upgrade is blocked for kernel removal');
 is_eq('apt-get -y full-upgrade|', stage(\&main::run_full_upgrade, "Inst package-a\nRemv obsolete-library", 1), 'approved benign full-upgrade runs once');
 is_eq('', stage(\&main::run_full_upgrade, "Inst package-a\nRemv obsolete-library", 0), 'declined full-upgrade does not execute');
-is_eq('', stage(\&main::run_autoremove, 'Remv linux-modules-6.1.0-1-amd64', 1), 'autoremove is blocked for kernel modules');
-is_eq('apt-get -y autoremove --purge|', stage(\&main::run_autoremove, 'Remv orphaned-library', 1), 'approved benign autoremove runs once');
+is_eq('0', join(',', @DEFAULTS), 'full-upgrade that removes a package defaults to no');
+stage(\&main::run_full_upgrade, 'Inst package-a', 0);
+is_eq('1', join(',', @DEFAULTS), 'full-upgrade that removes nothing defaults to yes');
+# `apt-get -s autoremove --purge` prints `Purg` (measured on apt 3.0), so that is the fixture.
+is_eq('', stage(\&main::run_autoremove, 'Purg linux-modules-6.1.0-1-amd64 [6.1.1]', 1), 'autoremove is blocked for kernel modules');
+is_eq('apt-get -y autoremove --purge|', stage(\&main::run_autoremove, 'Purg orphaned-library [1.0]', 1), 'approved benign autoremove runs once');
+is_eq('0', join(',', @DEFAULTS), 'autoremove defaults to no');
 is_eq('apt-get -y upgrade --with-new-pkgs|', stage(\&main::run_upgrade, 'Inst package-a', 1), 'approved upgrade runs once');
 is_eq('', stage(\&main::run_upgrade, 'Inst package-a', 0), 'declined upgrade does not execute');
+is_eq('1', join(',', @DEFAULTS), 'upgrade defaults to yes');
 
 
 # ---- build companions --------------------------------------------------------------
@@ -147,6 +154,7 @@ my $exact = "Purg linux-headers-6.12.116+deb13-amd64 [6.12.116-1]\nPurg linux-he
 is_eq('apt-get -y purge linux-headers-6.12.116+deb13-amd64 linux-headers-6.12.116+deb13-common linux-kbuild-6.12.116+deb13|',
 	stage(\&main::run_kernel_cleanup, $exact, 1), 'confirmed post-reboot strip runs one purge of the build companions');
 is_eq('', stage(\&main::run_kernel_cleanup, $exact, 0), 'declined kernel purge executes nothing');
+is_eq('1', join(',', @DEFAULTS), 'kernel purge defaults to yes');
 is_eq('', stage(\&main::run_kernel_cleanup, "$exact\nPurg some-dkms-module [1.0]", 1), 'an unlisted Purg in the simulated purge refuses the kernel purge');
 is_eq('', stage(\&main::run_kernel_cleanup, "$exact\nRemv some-dkms-module [1.0]", 1), 'an unlisted Remv in the simulated purge refuses the kernel purge');
 
@@ -165,6 +173,7 @@ $CAPTURE{uname} = sub { return ('6.1.0-3-amd64', 0); };
 is_eq('dpkg --purge linux-image-6.1.0-1-amd64 linux-modules-6.1.0-1-amd64 linux-modules-extra-6.1.0-0-amd64 linux-image-unsigned-6.1.0-9-amd64 linux-image-6.1.0-5-amd64|',
 	stage(\&main::run_rc_kernel_cleanup, '', 1), 'confirmed rc sweep purges every rc kernel package once, not blocked as boot-critical');
 is_eq('', stage(\&main::run_rc_kernel_cleanup, '', 0), 'declined rc sweep executes nothing');
+is_eq('1', join(',', @DEFAULTS), 'rc sweep defaults to yes');
 $RC = "linux-image-6.1.0-3-amd64\tii ";
 is_eq('', stage(\&main::run_rc_kernel_cleanup, '', 1), 'no rc packages: nothing executes even when confirm would accept');
 
@@ -250,6 +259,45 @@ is_eq('1', join(',', @CONFIRMS), 'sentinel confirm answer is still queued');
 @CONFIRMS = ();
 delete $ENV{DEBIAN_MAINTENANCE_SHIM};
 rmdir $ntmp;
+
+# ---- --yes, whole run ------------------------------------------------------------------
+print "[--yes] main() takes every default without a terminal\n";
+{
+	no warnings 'redefine';
+	local *main::require_root = sub { 1 };
+	local *main::require_tty = sub { die "require_tty called under --yes\n" };
+	local %ENV = (%ENV, DEBIAN_MAINTENANCE_SHIM => '/opt/x/debian-maintenance.sh');
+	local $main::REBOOT_REQUIRED_FILE = '/nonexistent/reboot-required';
+	%HAVE = (journalctl => 1);
+	$CAPTURE{uname} = sub { return ('6.1.0-3-amd64', 0); };
+	$CAPTURE{du} = sub { return ("1.0K\t$_[1]", 0); };
+	$CAPTURE{journalctl} = sub { return ('Archived and active journals take up 633.4M in the file system.', 0); };
+	$CAPTURE{'dpkg-query'} = sub { return (join("\n", "linux-image-6.1.0-2-amd64\t6.1.2\tii ", "linux-image-6.1.0-3-amd64\t6.1.3\tii "), 0); };
+	my %sim;
+	$CAPTURE{'apt-get'} = sub { return ($sim{$_[1]} // '', 0); };
+	my $yes_run = sub {
+		%sim = @_; @RUN_LOG = (); @main::SKIPPED = (); @CONFIRMS = ();
+		my $buf = '';
+		open(my $o, '>&', \*STDOUT); open(my $e, '>&', \*STDERR);
+		close(STDOUT); open(STDOUT, '>', \$buf); open(STDERR, '>', '/dev/null');
+		my $rc = eval { main::main('--yes') };
+		my $died = $@;
+		close(STDOUT); open(STDOUT, '>&', $o); open(STDERR, '>&', $e);
+		return (defined $rc ? $rc : "died: $died", $buf);
+	};
+	my $o = '-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold';
+	my ($rc, $text) = $yes_run->(upgrade => 'Inst package-a', 'full-upgrade' => 'Inst package-b', autoclean => $DEL);
+	is_eq('0', $rc, '--yes completes without a terminal');
+	is_eq("apt-get update|apt-get -y $o upgrade --with-new-pkgs|apt-get check|apt-get -y $o full-upgrade|apt-get check|apt-get -y $o autoclean|journalctl --vacuum-size=200M|", run_log(), '--yes applies the default-yes steps, keeps config files, never clears the whole cache');
+	is_eq('noninteractive', $ENV{DEBIAN_FRONTEND}, '--yes asks no package questions');
+	like_is($text, qr/==== SKIPPED ====\nNothing skipped\.\n/, '--yes says when nothing was skipped');
+	($rc, $text) = $yes_run->('full-upgrade' => "Inst package-b\nRemv old-b [1.0]", autoremove => 'Purg orphan-a [1.0]');
+	falsy('--yes runs neither a removing full-upgrade nor autoremove', scalar grep { /full-upgrade|autoremove/ } @RUN_LOG);
+	like_is($text, qr/OPEN: full-upgrade: it would remove old-b\nOPEN: autoremove: it would purge orphan-a\nTo review, run without --yes: sudo \/opt\/x\/debian-maintenance\.sh\n/, '--yes lists what it skipped and how to review it');
+	($rc, $text) = $yes_run->('full-upgrade' => "Remv linux-image-6.1.0-3-amd64 [1.0]");
+	like_is($text, qr/OPEN: full-upgrade: boot-critical package removal/, '--yes lists a guard refusal');
+	$main::ASSUME_DEFAULTS = 0; @main::APT_OPTS = ();
+}
 
 printf "UNIT %d passed, %d failed\n", $pass, $fail;
 exit($fail ? 1 : 0);
